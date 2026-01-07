@@ -133,6 +133,7 @@ export const FIELD = {
     calendarReauthAttempts: 'Calendar Reauth Attempts (24h)',
     urgentReminderCount: 'Urgent Reminder Count',
     urgentAckTimeout: 'Urgent Ack Timeout Minutes',
+    defaultState:    'Default State',
     onboarding:      'Onboarding Form Link',
     notes:           'Notes',
     // Legacy fields (keep for backward compatibility)
@@ -1039,6 +1040,138 @@ function extractFirstName(fullName) {
 }
 
 /**
+ * Normalize state abbreviation (e.g., "Ohio" -> "OH", "OH" -> "OH")
+ * 
+ * @param {string} state - State name or abbreviation
+ * @returns {string} Normalized state abbreviation or empty string
+ */
+function normalizeState(state) {
+  if (!state) return '';
+  
+  const stateStr = String(state).trim();
+  const stateLower = stateStr.toLowerCase();
+  
+  // Common state mappings
+  const stateMap = {
+    'ohio': 'OH',
+    'oh': 'OH',
+    'michigan': 'MI',
+    'mi': 'MI',
+    'indiana': 'IN',
+    'in': 'IN',
+    'pennsylvania': 'PA',
+    'pa': 'PA',
+    'kentucky': 'KY',
+    'ky': 'KY',
+    'west virginia': 'WV',
+    'wv': 'WV'
+  };
+  
+  if (stateMap[stateLower]) {
+    return stateMap[stateLower];
+  }
+  
+  // If already 2 uppercase letters, return as-is
+  if (stateStr.length === 2 && stateStr === stateStr.toUpperCase()) {
+    return stateStr;
+  }
+  
+  // Otherwise return empty (unknown state)
+  return '';
+}
+
+/**
+ * Parse address string to extract street, city, and zip components.
+ * Handles various formats like "1501 Lafayette Boulevard, Toledo, OH 43402" or "1501 Lafayette Boulevard, Toledo".
+ * 
+ * @param {string} address - Full address string
+ * @param {string} zip - Optional separate ZIP code
+ * @returns {object} { street: string, city: string, zip: string }
+ */
+function parseAddress(address, zip = '') {
+  if (!address) return { street: '', city: '', zip: '' };
+  
+  const addressStr = String(address).trim();
+  const zipStr = String(zip || '').trim();
+  
+  // Try to extract ZIP from address if not provided separately
+  // Pattern: 5 digits at the end, possibly preceded by state abbreviation
+  const zipMatch = addressStr.match(/\b(\d{5})\b/);
+  const extractedZip = zipMatch ? zipMatch[1] : zipStr;
+  
+  // Remove ZIP from address string for parsing
+  let addressWithoutZip = addressStr.replace(/\b\d{5}\b/, '').trim();
+  
+  // Split by commas to get parts
+  const parts = addressWithoutZip.split(',').map(s => s.trim()).filter(Boolean);
+  
+  if (parts.length === 0) {
+    return { street: addressStr, city: '', zip: extractedZip };
+  }
+  
+  // Last part is likely city (or city + state)
+  const lastPart = parts[parts.length - 1];
+  const streetParts = parts.slice(0, -1);
+  const street = streetParts.join(', ') || addressStr;
+  
+  // Check if last part contains state abbreviation (2 uppercase letters)
+  const stateMatch = lastPart.match(/\b([A-Z]{2})\b/);
+  const city = stateMatch ? lastPart.replace(/\b[A-Z]{2}\b/, '').trim() : lastPart;
+  
+  return {
+    street: street.trim(),
+    city: city.trim(),
+    zip: extractedZip
+  };
+}
+
+/**
+ * Format display address string without duplicate city names.
+ * 
+ * @param {string} streetAddress - Full address from caller (may already include city)
+ * @param {string} city - City name (if captured separately)
+ * @param {string} zip - ZIP code
+ * @param {string} defaultState - Default state abbreviation (e.g., "OH") or empty string
+ * @returns {string} Formatted address string (e.g., "1501 Lafayette Boulevard, Toledo, OH 43402")
+ */
+function formatDisplayAddress(streetAddress, city, zip, defaultState = '') {
+  if (!streetAddress) return '';
+  
+  // Parse address to extract components
+  const parsed = parseAddress(streetAddress, zip);
+  
+  // Use provided city if available, otherwise use parsed city
+  const cityName = String(city || parsed.city || '').trim();
+  const zipCode = parsed.zip || String(zip || '').trim();
+  const state = normalizeState(defaultState);
+  
+  // Check if streetAddress already contains the city (case-insensitive)
+  const streetLower = parsed.street.toLowerCase();
+  const cityLower = cityName.toLowerCase();
+  const cityAlreadyInStreet = cityName && streetLower.includes(cityLower);
+  
+  // Build address parts
+  const parts = [parsed.street];
+  
+  // Only add city if it's not already in the street address
+  if (cityName && !cityAlreadyInStreet) {
+    parts.push(cityName);
+  }
+  
+  // Add state if provided
+  if (state) {
+    parts.push(state);
+  }
+  
+  // Add ZIP if provided
+  if (zipCode) {
+    parts.push(zipCode);
+  }
+  
+  return parts.join(', ');
+}
+
+/**
  * Detect urgency level from call description.
  * Returns { priority: "DANGER"|"URGENT"|null, jobType: string }.
  * 
@@ -1173,12 +1306,24 @@ async function handleEscalation({
     const callerPhonePretty = formatPhonePretty(callerPhone);
     const slotDisplay = bookedWindow || 'NOT BOOKED';
     
+    // Get default state from client config
+    const defaultState = normalizeState(clientFields[FIELD.clients.defaultState] || '');
+    
+    // Parse and format address without duplicate cities
+    const parsedAddr = parseAddress(serviceAddress || '', '');
+    const displayAddress = formatDisplayAddress(
+      serviceAddress || '',
+      parsedAddr.city,
+      parsedAddr.zip,
+      defaultState
+    );
+    
     // Build SMS message with exact format requirements
     let smsBody;
     if (priority === 'DANGER') {
-      smsBody = `DANGER:\n${callerName} ${callerPhonePretty} ${serviceAddress}\nSlot: ${slotDisplay}\n${summary}\nReply ACK to acknowledge.`;
+      smsBody = `DANGER:\n${callerName} ${callerPhonePretty} ${displayAddress}\nSlot: ${slotDisplay}\n${summary}\nReply ACK to acknowledge.`;
     } else {
-      smsBody = `URGENT LEAK:\n${callerName} ${callerPhonePretty} ${serviceAddress}\nSlot: ${slotDisplay}\n${summary}\nReply ACK to acknowledge.`;
+      smsBody = `URGENT LEAK:\n${callerName} ${callerPhonePretty} ${displayAddress}\nSlot: ${slotDisplay}\n${summary}\nReply ACK to acknowledge.`;
     }
     
     // Send initial SMS to resolved contact
@@ -1340,6 +1485,18 @@ async function processEscalationReminders() {
         
         const callerPhonePretty = formatPhonePretty(callerPhone);
         
+        // Get default state from client config
+        const defaultState = normalizeState(clientFields[FIELD.clients.defaultState] || '');
+        
+        // Parse and format address without duplicate cities
+        const parsedAddr = parseAddress(serviceAddress || '', '');
+        const displayAddress = formatDisplayAddress(
+          serviceAddress || '',
+          parsedAddr.city,
+          parsedAddr.zip,
+          defaultState
+        );
+        
         // Determine FROM number
         let fromNumber = null;
         const dids = parseMulti(clientFields[FIELD.clients.dids]);
@@ -1349,9 +1506,9 @@ async function processEscalationReminders() {
         // Build reminder SMS with exact format
         let reminderBody;
         if (priority === 'DANGER') {
-          reminderBody = `DANGER:\n${callerName} ${callerPhonePretty} ${serviceAddress}\nSlot: ${bookedWindow}\n${summary}\nReply ACK to acknowledge.`;
+          reminderBody = `DANGER:\n${callerName} ${callerPhonePretty} ${displayAddress}\nSlot: ${bookedWindow}\n${summary}\nReply ACK to acknowledge.`;
         } else {
-          reminderBody = `URGENT LEAK:\n${callerName} ${callerPhonePretty} ${serviceAddress}\nSlot: ${bookedWindow}\n${summary}\nReply ACK to acknowledge.`;
+          reminderBody = `URGENT LEAK:\n${callerName} ${callerPhonePretty} ${displayAddress}\nSlot: ${bookedWindow}\n${summary}\nReply ACK to acknowledge.`;
         }
         
         await sendSms(reminderTargetPhone, reminderBody, fromNumber);
@@ -1757,6 +1914,9 @@ app.post('/fallback', async (req, res) => {
     const digits = callerPhoneRaw.replace(/\D/g, '');
     const callerLast4 = digits.length >= 4 ? digits.slice(-4) : null;
     
+    // Get default state from client config and normalize it
+    const defaultState = normalizeState(f[FIELD.clients.defaultState] || '');
+    
     const vars = {
       business_name: asStr(f[FIELD.clients.name]),
       voice: asStr(f[FIELD.clients.voice] || 'friendly, concise'),
@@ -1768,6 +1928,7 @@ app.post('/fallback', async (req, res) => {
       business_hours: asStr(f[FIELD.clients.hours] || ''),
       notes: asStr(f[FIELD.clients.notes] || ''),
       taxonomy: asStr(TAXONOMY.join(', ')),
+      default_state: defaultState, // Default state abbreviation (e.g., "OH") for address formatting
       client_id: client.id,
       to_did: toDid,
       caller_phone: callerPhoneRaw || '',
@@ -2241,6 +2402,9 @@ app.post('/vapi/assistant', async (req, res) => {
     const digits = callerPhoneRaw.replace(/\D/g, '');
     const callerLast4 = digits.length >= 4 ? digits.slice(-4) : null;
 
+    // Get default state from client config and normalize it
+    const defaultState = normalizeState(f[FIELD.clients.defaultState] || '');
+    
     // Build variables for the Vapi assistant
     const vars = {
       business_name: asStr(f[FIELD.clients.name]),
@@ -2253,6 +2417,7 @@ app.post('/vapi/assistant', async (req, res) => {
       business_hours: asStr(f[FIELD.clients.hours] || ''),
       notes: asStr(f[FIELD.clients.notes] || ''),
       taxonomy: asStr(TAXONOMY.join(', ')),
+      default_state: defaultState, // Default state abbreviation (e.g., "OH") for address formatting
 
       client_id: clientRecordId,
       to_did: toDid,
@@ -3320,6 +3485,18 @@ app.post('/api/appointments/update', requireSecret, async (req, res) => {
       const address = lead.fields[FIELD.leads.address] || p.address || '';
       const job = lead.fields[FIELD.leads.job] || p.job || '';
       const jobNorm = lead.fields[FIELD.leads.jobNorm] || p.job_normalized || '';
+      
+      // Get default state from client config
+      const defaultState = normalizeState(clientFields[FIELD.clients.defaultState] || '');
+      
+      // Parse and format address without duplicate cities
+      const parsedAddr = parseAddress(address || '', p.zip || '');
+      const displayAddress = formatDisplayAddress(
+        address || '',
+        parsedAddr.city,
+        parsedAddr.zip || p.zip || '',
+        defaultState
+      );
 
       // Determine slot window from startAt time (convert to local timezone)
       const startDateForWindow = new Date(startAt);
@@ -3351,7 +3528,7 @@ app.post('/api/appointments/update', requireSecret, async (req, res) => {
         const ev = await gcal.events.insert({
           calendarId: calId,
           requestBody: {
-            summary: `${firstName} – ${address} – ${job}`,
+            summary: `${firstName} – ${displayAddress} – ${job}`,
             description: descParts.join('\n'),
             start: { dateTime: startAt, timeZone: clientTz },
             end: { dateTime: endAt, timeZone: clientTz }
@@ -3389,7 +3566,7 @@ app.post('/api/appointments/update', requireSecret, async (req, res) => {
         [FIELD.leads.jobNorm]: urgencyResult.jobType || jobNorm, // Use detected job type if available
         [FIELD.leads.slot]: slotWindow,
         [FIELD.leads.status]: 'Booked',
-        [FIELD.leads.startAt]: startAt, // Timestamp field
+        // Note: Timestamp field is computed by Airtable - do not set startAt
         [FIELD.leads.endAt]: endAt,
         [FIELD.leads.source]: channel,
         [FIELD.leads.rescheduleCount]: 0,
@@ -3515,7 +3692,7 @@ app.post('/api/appointments/update', requireSecret, async (req, res) => {
       const newDesc = `${currentDesc}${rescheduleNote}`.trim();
 
       await tblLeads.update(existingAppointment.id, {
-        [FIELD.leads.startAt]: startAt,
+        // Note: Timestamp field is computed by Airtable - do not set startAt
         [FIELD.leads.endAt]: endAt,
         [FIELD.leads.rescheduleCount]: rescheduleCount,
         [FIELD.leads.source]: channel,
@@ -3641,8 +3818,8 @@ try {
       [FIELD.leads.status]:    isUrgent ? 'New' : 'Pending', // Urgent leads start as "New"
       [FIELD.leads.tags]:      Array.isArray(p.tags) ? p.tags : undefined,
       [FIELD.leads.sourceDid]: toDid || '',
-      [FIELD.leads.source]:    'Phone', // Always "Phone" for voice calls
-      [FIELD.leads.startAt]: new Date().toISOString() // Current timestamp
+      [FIELD.leads.source]:    'Phone' // Always "Phone" for voice calls
+      // Note: Timestamp field is computed by Airtable - do not set it
     };
 
     // Set Call ID if available
@@ -4282,8 +4459,22 @@ app.post('/tool/book_slot', requireSecret, async (req, res) => {
       p.access_notes ? `Access notes: ${p.access_notes}` : null
     ].filter(Boolean);
 
+    // Get default state from client config
+    const defaultState = normalizeState(f[FIELD.clients.defaultState] || '');
+    
+    // Parse address to extract city and zip
+    const parsedAddr = parseAddress(p.address || '', p.zip || '');
+    
+    // Format display address without duplicate cities for calendar summary
+    const displayAddress = formatDisplayAddress(
+      p.address || '',
+      parsedAddr.city,
+      parsedAddr.zip || p.zip || '',
+      defaultState
+    );
+    
     const requestBody = {
-      summary: `${firstName} – ${p.address || ''} – ${p.job || ''}`,
+      summary: `${firstName} – ${displayAddress} – ${p.job || ''}`,
       description: descParts.join('\n'),
       start: { dateTime: booked.startISO, timeZone: clientTz },
       end:   { dateTime: booked.endISO,   timeZone: clientTz }
@@ -4552,8 +4743,8 @@ app.post('/tool/book_slot', requireSecret, async (req, res) => {
         [FIELD.leads.status]: isUrgent ? 'New' : 'Confirmed', // Urgent leads start as "New"
         [FIELD.leads.tags]: Array.isArray(p.tags) ? p.tags : undefined,
         [FIELD.leads.sourceDid]: did || '',
-        [FIELD.leads.source]: 'Phone', // Always "Phone" for voice calls
-        [FIELD.leads.startAt]: booked.startISO // Use booked slot start time
+        [FIELD.leads.source]: 'Phone' // Always "Phone" for voice calls
+        // Note: Timestamp field is computed by Airtable - do not set startAt
       };
 
       // Set Call ID if available
